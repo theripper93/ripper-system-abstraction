@@ -272,6 +272,20 @@ async function testCurrencyActor(actor) {
     fail("currency.getTotal", "non-numeric total");
   }
 
+  const coins = { [unit]: 3 };
+  if (api.currency.getAmount(coins, unit) === 3) pass("currency.getAmount", `3 ${unit}`);
+  else fail("currency.getAmount", `expected 3 ${unit}, got ${api.currency.getAmount(coins, unit)}`);
+
+  if (api.currency.canAfford(coins, { [unit]: 3 }) && !api.currency.canAfford(coins, { [unit]: 4 })) {
+    pass("currency.canAfford", `3 ${unit} pay 3, not 4`);
+  } else {
+    fail("currency.canAfford", `3 ${unit}`);
+  }
+
+  const left = api.currency.withdraw(coins, { [unit]: 2 });
+  if (left?.[unit] === 1 && coins[unit] === 3) pass("currency.withdraw", JSON.stringify(left));
+  else fail("currency.withdraw", JSON.stringify(left));
+
   const addResult = await api.currency.add(actor, { [unit]: 1 });
   if (round(api.currency.getTotal(actor)) === round(beforeTotal + step)) {
     pass("currency.add", `total ${round(beforeTotal)} -> ${round(api.currency.getTotal(actor))}`);

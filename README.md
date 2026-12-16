@@ -65,6 +65,22 @@ When a system is missing from the table above, or its support lacks something yo
 
 The configuration is exposed as `game.modules.get("ripper-system-abstraction").API.config`: `fields` and `currencyFields` (the configurable fields), `get()`, `set(config)` (GM only), `clear()`, `sanitize(value)`, `describeField(id)` (what the built-in adapter provides), `getAdapterCurrency()`, `getAdapterOptions()`, `readFieldValue(document, id)` and `isExtraTypesEnabled(config?)`. The regular API getters and setters already use the configuration; nothing else is needed to support it. When the GM maps the creature type to a system path, `actor.getAllTypes()` also lists the values world actors hold there, read when it is called.
 
+#### Coins on your own documents
+
+`API.currency` works on Actors and on any document type registered with `registerWallet`. Register from the same hook as the requirements below:
+
+```js
+Hooks.once("ripper-system-abstraction.registerRequirements", () => {
+    const { currency } = game.modules.get("ripper-system-abstraction").API;
+    currency.registerWallet("JournalEntryPage", "my-module.chest", {
+        get: (page) => page.system.coins,
+        set: (page, amounts) => Object.fromEntries(Object.entries(amounts).map(([id, amount]) => [`system.coins.${id}`, amount])),
+    });
+});
+```
+
+`get`, `getTotal`, `getAmount`, `canAfford`, `withdraw`, `set`, `add` and `remove` then accept those pages. Writes use `document.update`, so the user needs permission on the document; `update: false` returns the payload instead.
+
 #### Declaring what your module needs
 
 Modules can declare which RSA features they rely on, so GMs see a yellow symbol on what is still missing. Register from the hook RSA fires once at ready (after the system adapter is loaded, before `API.ready` resolves); nothing runs when RSA is missing or disabled:

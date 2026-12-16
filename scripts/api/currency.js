@@ -6,6 +6,12 @@ import {
   unsupported,
 } from "./core.js";
 
+const wallets = new Map();
+
+function registeredWallet(document) {
+  return wallets.get(`${document?.documentName}.${document?.type}`) ?? null;
+}
+
 function currencyConfig(dp) {
   return dp.currency ?? {};
 }
@@ -51,6 +57,8 @@ function storedDenominationPath(item, spec) {
 }
 
 function readWallet(actor, config) {
+  const registered = registeredWallet(actor);
+  if (registered) return completeWallet(registered.get(actor), config);
   const handler = actorHandler(config);
   if (handler) return handler.get(actor) ?? {};
   const wallet = {};
@@ -59,6 +67,11 @@ function readWallet(actor, config) {
     if (amount !== undefined) wallet[name] = amountOf(amount) ?? 0;
   }
   return wallet;
+}
+
+/** Plain amounts completed with every denomination of the system. */
+function completeWallet(amounts, config) {
+  return Object.fromEntries(Object.keys(config.denominations ?? {}).map((name) => [name, Number(amounts?.[name]) || 0]));
 }
 
 function assertDenominations(actor, wallet, currency, operation) {
@@ -70,10 +83,16 @@ function assertDenominations(actor, wallet, currency, operation) {
 /**
  * Persist a new wallet state. Path-based wallets write only the changed
  * denominations (honouring `update: false`); handler-based wallets receive
- * the changed absolute amounts through `handler.set`.
+ * the changed absolute amounts through `handler.set`. Registered wallets build
+ * their own update payload.
  */
 function commit(actor, config, before, after, operation, options) {
   const changed = Object.fromEntries(Object.entries(after).filter(([name, amount]) => amount !== before[name]));
+  const registered = registeredWallet(actor);
+  if (registered) {
+    const changes = registered.set(actor, changed);
+    return options.update === false ? changes : actor.update(changes).then(() => actor);
+  }
   const handler = actorHandler(config);
   if (handler) {
     if (options.update === false) throw unsupported(actor, operation, "update: false is not available for handler-based currency");
@@ -86,6 +105,24 @@ function commit(actor, config, before, after, operation, options) {
 }
 
 /**
+ * The worth of each denomination in whole units of the smallest of `names`,
+ * so amounts can be compared without fractions.
+ */
+function coinScale(config, names) {
+  const unit = Math.min(...names.map((name) => denominationRatio(config, name)));
+  return (name) => Math.round(denominationRatio(config, name) / unit);
+}
+
+/** The wallet of a Document, or plain `{denomination: amount}` coins. */
+function walletOf(source, config) {
+  return source instanceof foundry.abstract.Document ? readWallet(source, config) : completeWallet(source, config);
+}
+
+function configOf(source) {
+  return currencyConfig(resolveDataPaths(source instanceof foundry.abstract.Document ? source : undefined));
+}
+
+/**
  * Pay `request` out of `wallet`, spending the requested denominations first,
  * then the largest coins that fit, and finally breaking the smallest coin that
  * covers the remainder and returning change in lower denominations (except
@@ -95,8 +132,7 @@ function commit(actor, config, before, after, operation, options) {
  */
 function withdraw(config, wallet, request) {
   const names = Object.keys(wallet).sort((a, b) => denominationRatio(config, b) - denominationRatio(config, a));
-  const unit = Math.min(...names.map((name) => denominationRatio(config, name)));
-  const scale = (name) => Math.round(denominationRatio(config, name) / unit);
+  const scale = coinScale(config, names);
   const next = { ...wallet };
 
   let owed = 0;
@@ -130,11 +166,26 @@ function withdraw(config, wallet, request) {
 }
 
 /**
- * Currency operations. Uses `dataPaths.currency` (base denomination, relative
+ * Currency operations, on Actors and on any other Document that holds coins
+ * (see `registerWallet`). Uses `dataPaths.currency` (base denomination, relative
  * denomination values, and per-denomination storage paths) and never
  * references system-specific paths directly.
  */
 export const currency = {
+  /**
+   * Declare where a document type keeps its coins, so every wallet operation
+   * here works on it as on an Actor. Registering again replaces the entry.
+   *
+   * @param {string} documentName  e.g. "JournalEntryPage".
+   * @param {string} type  The document subtype, e.g. "my-module.chest".
+   * @param {Object} wallet
+   * @param {function(Document): Object<string, number>} wallet.get  Amounts per denomination; missing ones count as 0.
+   * @param {function(Document, Object<string, number>): Object<string, *>} wallet.set  The update payload storing the given absolute amounts (changed denominations only).
+   */
+  registerWallet(documentName, type, { get, set }) {
+    wallets.set(`${documentName}.${type}`, { get, set });
+  },
+
   /**
    * Every denomination the system declares, ordered from lowest to highest
    * value. `value` is the worth of one unit expressed in the base
@@ -166,7 +217,7 @@ export const currency = {
    * @returns {Object<string, number>}
    */
   get(actor) {
-    return readWallet(actor, currencyConfig(resolveDataPaths(actor)));
+    return readWallet(actor, configOf(actor));
   },
 
   /**
@@ -177,8 +228,52 @@ export const currency = {
    * @returns {number}
    */
   getTotal(actor) {
-    const config = currencyConfig(resolveDataPaths(actor));
+    const config = configOf(actor);
     return toBase(config, readWallet(actor, config));
+  },
+
+  /**
+   * How many whole coins of one denomination the currency is worth in total,
+   * whatever coins it is made of. Use this instead of dividing `getTotal`,
+   * whose decimal values can round one coin down.
+   *
+   * @param {Document|Object<string, number>} source  A Document with a wallet, or plain amounts per denomination.
+   * @param {string} id  The denomination.
+   * @returns {number}  0 when the system has no such denomination.
+   */
+  getAmount(source, id) {
+    const config = configOf(source);
+    if (!config.denominations?.[id]) return 0;
+    const wallet = walletOf(source, config);
+    const scale = coinScale(config, [...Object.keys(wallet), id]);
+    const total = Object.entries(wallet).reduce((sum, [name, amount]) => sum + (Number(amount) || 0) * scale(name), 0);
+    return Math.floor(Math.round(total * 1e6) / 1e6 / scale(id));
+  },
+
+  /**
+   * The coins left after paying `cost`, making change by the same rules as
+   * `remove`. Nothing is written.
+   *
+   * @param {Document|Object<string, number>} source  A Document with a wallet, or plain amounts per denomination.
+   * @param {Object<string, number>} cost
+   * @returns {Object<string, number>|null}  null when the cost can't be paid.
+   */
+  withdraw(source, cost = {}) {
+    const config = configOf(source);
+    const wallet = walletOf(source, config);
+    if (Object.keys(cost).some((name) => !(name in wallet))) return null;
+    return withdraw(config, wallet, cost);
+  },
+
+  /**
+   * Whether `cost` can be paid.
+   *
+   * @param {Document|Object<string, number>} source  A Document with a wallet, or plain amounts per denomination.
+   * @param {Object<string, number>} cost
+   * @returns {boolean}
+   */
+  canAfford(source, cost = {}) {
+    return currency.withdraw(source, cost) !== null;
   },
 
   /**
@@ -192,7 +287,7 @@ export const currency = {
    * @returns {Promise<Actor|Object<string,*>>}
    */
   set(actor, currency = {}, options = {}) {
-    const config = currencyConfig(resolveDataPaths(actor));
+    const config = configOf(actor);
     const wallet = readWallet(actor, config);
     assertDenominations(actor, wallet, currency, "currency.set");
     return commit(actor, config, wallet, { ...wallet, ...currency }, "currency.set", options);
@@ -208,7 +303,7 @@ export const currency = {
    * @returns {Promise<Actor|Object<string,*>>}
    */
   add(actor, currency = {}, options = {}) {
-    const config = currencyConfig(resolveDataPaths(actor));
+    const config = configOf(actor);
     const wallet = readWallet(actor, config);
     assertDenominations(actor, wallet, currency, "currency.add");
     const next = { ...wallet };
@@ -229,7 +324,7 @@ export const currency = {
    * @returns {Promise<Actor|Object<string,*>>}
    */
   remove(actor, currency = {}, options = {}) {
-    const config = currencyConfig(resolveDataPaths(actor));
+    const config = configOf(actor);
     const wallet = readWallet(actor, config);
     assertDenominations(actor, wallet, currency, "currency.remove");
     const next = withdraw(config, wallet, currency);
